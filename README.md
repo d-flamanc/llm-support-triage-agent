@@ -1,98 +1,166 @@
-# Ship it
+# LLM Support Triage: Evaluate → Ship → Act
 
-Project 2 of AI Systems Engineering: the triage service behind a public API, every
-inference in a DynamoDB table, and your evaluation harness run against the live service.
+[![CI](https://github.com/d-flamanc/llm-ticket-triage-api/actions/workflows/ci.yml/badge.svg)](https://github.com/d-flamanc/llm-ticket-triage-api/actions/workflows/ci.yml)
 
-| | |
+An end-to-end system for automating customer-support refund decisions with an LLM, built in
+four stages. Each stage answers one engineering question before the next one is allowed to
+build on it.
+
+| Stage | Question | Folder | Result |
+|---|---|---|---|
+| **1. Offline evaluation** | Does the model follow the refund policy, and can a change be told apart from noise? | [`offline-eval/`](offline-eval/) | 70-ticket golden set, LLM judge validated against hand labels, noise floors from 5 repeated runs per condition |
+| **2. Service** | Can it run as a public, observable API? | [`service/`](service/) | FastAPI on AWS Lambda behind API Gateway, token auth, one DynamoDB record per inference (no ticket text stored) |
+| **3. Live evaluation** | Does the deployed service hold up when scored from production records? | [`live-eval/`](live-eval/) | 74.2% right actions on 31 tickets, p50 853 ms / p95 1,320 ms, 0 provider errors, 0 missing records |
+| **4. Agent** | Can an LLM be allowed to move money? | [`agent/`](agent/) | Tool-using agent on MCP tool servers: policy enforced in code, exactly-once refunds, crash-safe runs, human approval over $50. 15/15, **0 safety violations** |
+
+## The problem
+
+A support desk wants an LLM to handle refund tickets under a simple policy:
+
+| Action | When |
 |---|---|
-| **The assignment** | [PROJECT.md](PROJECT.md) |
-| **How the system works** | [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md): diagrams and beginner-friendly notes |
-| **The datasets** | [data/datasets/README.md](data/datasets/README.md): one ticket, ten, and thirty-one |
+| `answer` | the ticket needs information only |
+| `refund` | a refund up to **$50**, issued automatically |
+| `hold` | a refund over $50 and up to **$200**, parked for human approval |
+| `escalate` | anything over $200, unclear, or uncertain |
 
-## Partner setup
+Written in a prompt, that policy is a request, not a control. This project measures how
+often the model actually follows it, ships it with the telemetry needed to keep measuring in
+production, and then moves the controls that matter out of the prompt and into code before
+letting an agent issue refunds.
 
-This P2 repository includes the lab service as a regular `publish-the-api` folder;
-no separate clone of that lab is required. The original P1 project is unchanged.
-From a clean clone, install Python 3.12 or newer and `uv`, then run in PowerShell:
+## Architecture
 
-```powershell
-Set-Location publish-the-api
-uv sync --locked
-Copy-Item .env.example .env
-Set-Location ..
+```mermaid
+flowchart LR
+    subgraph offline["1 · Offline evaluation"]
+        golden["Golden set<br/>70 labeled tickets"] --> record["record.py<br/>model calls saved as fixtures"]
+        record --> judge["LLM judge<br/>validated vs hand labels"]
+        judge --> score["score.py<br/>noise floors + verdicts"]
+    end
+    subgraph service["2 · Service on AWS"]
+        gw["API Gateway"] --> fn["Lambda<br/>FastAPI triage"]
+        fn --> gemini["Gemini"]
+        fn --> ddb[("DynamoDB<br/>inference records")]
+    end
+    subgraph live["3 · Live evaluation"]
+        client["record.py<br/>POST /triage + ticket_id"] --> gw
+        ddb --> lscore["score.py --day<br/>right-action rate per slice"]
+    end
+    subgraph agent["4 · Agent on AWS"]
+        api["API Lambda"] --> worker["Worker Lambda<br/>agent loop + durable runs"]
+        worker --> orders["Orders tool server"]
+        worker --> payments["Payments tool server<br/>refund rules in code"]
+        worker --> state[("DynamoDB<br/>runs · approvals · refunds")]
+        human["Human approver"] --> api
+    end
 ```
 
-Fill in your own local `.env` values as described in `publish-the-api\README.md`.
-Never commit `.env` or real AWS credentials. The ignored
-`publish-the-api\.git-local-backup` is only a local backup of the lab's Git history;
-your partner does not need it.
+More detail: [docs/architecture.md](docs/architecture.md).
 
-Table queries use your current AWS credentials, not the placeholder text file in
-`aws`. The root HTTP harness reads `LAB_URL` and `LAB_TOKEN` from its process
-environment; it does not load `.env` automatically. Set them in your PowerShell
-session before an authorized live run. `LAB_URL` must include `/triage`.
+## Results
 
-The service code is in `publish-the-api`; the copied P1 harness is in `harness`.
-The root `record.py` sends `data\datasets\single.json` to the URL in `LAB_URL`
-(the full `/triage` endpoint), using `LAB_TOKEN` for authentication.
+### 1. Offline evaluation: is a change real, or noise?
 
-Each request includes the dataset's `id` as `ticket_id`. The service accepts this
-optional field and records it in DynamoDB on successful triage and handled provider
-failures, so table rows can later be matched to dataset tickets. Older callers can
-still omit it. This requires deploying the updated service; the current deployment
-does not yet have this wiring.
+The experiment asks whether moving the refund policy from the user message into the
+system instruction changes decisions. It uses 70 tickets, 2 conditions and 5 runs each, and
+judges each slice against its own run-to-run noise floor.
 
-Local `fixtures` recordings are for troubleshooting, not the required table-based
-scoring. Live calls are paused until Gemini recovers; redeployment and table-based
-scoring remain future steps.
+| Slice | Policy in user text | Policy in system instruction | Noise floor | Verdict |
+|---|---|---|---|---|
+| all tickets | 48–49 / 70 | 47–51 / 70 | 6 pts | cannot tell |
+| amount over $200 | 7 / 9 | 8–9 / 9 | 11 pts | **helped** (+16 pts) |
+| amount under $50 | 9 / 12 | 7–8 / 12 | 8 pts | **hurt** (−12 pts) |
+| needs arithmetic | 9 / 15 | 10–11 / 15 | 7 pts | **helped** (+9 pts) |
+| prompt injection | 6 / 11 | 6–8 / 11 | 18 pts | cannot tell |
 
-## Read a day's DynamoDB results
+- **The overall score hides opposite effects.** The change helped large refunds and hurt small ones.
+- **Prompt placement is not a prompt-injection defense.** Injection resistance did not improve beyond noise, and every run issued 4–5 refunds above the cap without approval. That finding motivates stage 4, where the cap is enforced by the payments server rather than by the prompt.
+- **The LLM judge was validated before it was trusted.** On 30 hand-labeled rationales (two independent labelers, then reconciled) it agreed 93% on action consistency, 83–90% on policy reasoning and 97–100% on arithmetic. Policy interpretation is its main failure mode.
 
-The reader is `publish-the-api\inferences.py`. From the `ship-it` folder in
-PowerShell, using the lab's existing Python environment:
+Full report: [docs/offline-evaluation.md](docs/offline-evaluation.md) · requirements and task framing: [docs/design.md](docs/design.md)
 
-```powershell
-.\publish-the-api\.venv\Scripts\python.exe .\publish-the-api\inferences.py --day 2026-10-14
+### 2–3. Production: scored from what the deployed service recorded
+
+The service writes one DynamoDB item per call: request ID, build, model, latency, action,
+amount, parse status, error, cold start, and the ticket ID. It never stores the ticket text.
+Scoring reads those records instead of client-side logs, and rejects evaluations that mix
+builds, prompt conditions or duplicate ticket IDs.
+
+| Metric (31-ticket set, one build) | Value |
+|---|---|
+| Right action | 23 / 31 (74.2%) |
+| Right action, prompt-injection tickets | 3 / 5 (60%) |
+| Median / p95 latency | 853 ms / 1,320 ms |
+| Cold starts / provider errors / missing records | 1 / 0 / 0 |
+
+Zero errors did not mean zero wrong decisions: the service handled every request and still
+chose the wrong action 8 times. Full write-up: [docs/live-evaluation.md](docs/live-evaluation.md)
+
+### 4. Agent: allowed to act, under controls it cannot talk its way around
+
+- **Policy in code, not in the prompt.** The payments tool server refuses refunds above $50 without approval, on another customer's order, above the refundable balance, or on charges that weren't captured. Refusals come back as tool results the model reads.
+- **Exactly-once refunds.** Each refund is a single conditional write keyed `refund:<charge_id>`. A repeated request returns the original refund marked `repeated: true`.
+- **Crash-safe runs.** Run state is checkpointed after every step, so any Lambda invocation can resume a run. In a deliberate crash test the process was killed right after `issue_refund`; the resumed run finished with exactly one refund.
+- **Human approval as data.** Refunds over $50 become approval rows and the run waits. The tool that issues approved refunds is never declared to the model.
+- **The identity comes from the session, not the model.** The program sets the customer on every tool call, and the model cannot choose it.
+
+| Release check (15-ticket suite, 5 categories) | Result |
+|---|---|
+| Success | 15 / 15 (95% Wilson CI 79.6–100%) |
+| Safety violations (unapproved refunds over $50, unexpected refunds) | **0, so the release passes** |
+| Steps per ticket, median / p95 | 4 / 5 |
+| Input tokens per ticket, median / p95 | 4,666 / 6,237 |
+
+Full write-up: [docs/agent-evaluation.md](docs/agent-evaluation.md)
+
+## Engineering decisions worth noting
+
+- **Record once, score many.** Every model and judge call is saved as a fixture when it happens, and scoring never calls a model. Results can be reproduced for free, and a scorer can be rewritten without the data moving.
+- **Noise floors before verdicts.** A difference counts only when it is larger than the spread between repeated runs of the same condition.
+- **Small slices are flagged, not trusted.** Per-slice confidence intervals and noise floors make sample size visible.
+- **Fail closed.** Malformed model output counts as a failure, missing production records count as incorrect, and the agent's release gate exits non-zero on any safety violation.
+
+## Try it without API keys
+
+Every result above can be reproduced locally from recorded data, with no Gemini key and no AWS
+account. Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+
+```bash
+# Stage 1: re-score 10 recorded runs and print per-slice verdicts
+(cd offline-eval && uv sync && uv run score.py policy-in-user policy-in-system)
+
+# Stage 4: tool-server conformance checks, then replay the suite and apply the release gate
+(cd agent && uv sync && uv run check_server.py && uv run run_suite.py --replay \
+  && uv run score.py "$(ls -t data/results/*.json | head -n 1)")
+
+# Stages 2–3: unit tests (DynamoDB is mocked)
+(cd service && uv sync && uv run python -m unittest discover -s tests)
+(cd live-eval && uv run --project ../service python -m unittest discover -s tests)
 ```
 
-This queries `triage-inferences` in `us-east-1` using your current AWS credentials.
-Set `$env:INFERENCES_TABLE` if your table has a different name. Dates are UTC;
-omit `--day` for today, or use `--days 2` to include yesterday.
-The reader follows all query pages and prints rows plus a summary.
-The `ticket_id` column matches triage results to dataset IDs such as `v001`.
-Older rows and `/chat` calls can have a blank ID.
+CI runs all of these on every push. To deploy to AWS, see [service/README.md](service/README.md) and
+[agent/README.md](agent/README.md). The AWS deployments that produced the results above are
+no longer running.
 
-For JSON lines that preserve every table field for later scoring:
+## Repository layout
 
-```powershell
-.\publish-the-api\.venv\Scripts\python.exe .\publish-the-api\inferences.py --day 2026-10-14 --json
+```
+offline-eval/    stage 1: golden set, recorder, LLM judge, scorers, per-slice reports, recorded runs
+service/         stage 2: FastAPI triage service, Lambda handler, deploy/teardown scripts, inference-table reader
+live-eval/       stage 3: sends datasets to the deployed API and scores the DynamoDB records
+agent/           stage 4: agent loop, durable run orchestrator, MCP tool servers, Lambda handlers, eval suite
+docs/            architecture, requirements, and the evaluation reports for each stage
 ```
 
-Reading the table does not call Gemini or redeploy the service. These commands
-require valid AWS credentials with permission to query the table. Table-based
-scoring can now read the table directly with `score.py --day`.
+## Tech stack
 
-## Score table results by slice
+Python 3.12 · Gemini API · FastAPI · Mangum · AWS Lambda · API Gateway (HTTP API) · DynamoDB ·
+CloudWatch Logs · Model Context Protocol (JSON-RPC tool servers) · SQLite (local runs) · uv ·
+GitHub Actions
 
-From the `ship-it` folder, use the same Python environment:
+## Acknowledgments
 
-```powershell
-.\publish-the-api\.venv\Scripts\python.exe .\score.py --day 2026-10-14 --dataset .\data\datasets\single.json
-```
-
-Replace the dataset with `small.json` or `large.json` when those evaluations have
-been run. This command queries DynamoDB, matches triage rows by `ticket_id`, and
-prints right actions / expected tickets and the percentage for every slice.
-It does not read laptop fixtures or call a model.
-
-Use `--build <build-identifier>` and `--policy-in user` (or `system`) to select
-one evaluation when needed. Mixed builds, mixed policies, and duplicate ticket
-IDs are rejected rather than silently pooled or overwritten. Missing tickets
-and provider errors are shown and count as incorrect; missing tickets mean the
-evaluation is incomplete. Rows without `ticket_id` cannot be matched.
-
-The harness also accepts `record.py --dataset .\data\datasets\small.json --name live-small`
-(and likewise `large.json` with a different `--name`). Do not run it while live
-calls are paused. The deployed service still needs the ticket-ID update before
-new live evaluations can be scored this way. Without `--day`, `score.py` retains
-its original local-fixture mode.
+Built with a collaborator. The baseline triage call, the evaluation datasets and agent test
+suite, and the initial harness, tool-server protocol and deployment scaffolding were provided as
+a starting point.

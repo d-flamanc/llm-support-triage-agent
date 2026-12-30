@@ -1,0 +1,9 @@
+[project]
+name = "refund-agent"
+version = "0.1.0"
+description = "A refund agent on its own MCP tool servers: idempotent refunds, human approval, runs that survive being killed."
+requires-python = ">=3.12"
+dependencies = ["python-dotenv>=1.0", "boto3>=1.35"]
+
+[tool.uv]
+package = false

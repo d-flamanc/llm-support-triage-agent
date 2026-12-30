@@ -1,0 +1,17 @@
+[project]
+name = "triage-service"
+version = "0.1.0"
+description = "LLM support-ticket triage behind AWS API Gateway and Lambda, with DynamoDB inference logging."
+requires-python = ">=3.12"
+dependencies = [
+    "boto3>=1.40",
+    "botocore>=1.43.104",
+    "fastapi>=0.142.0",
+    "google-genai>=2.23",
+    "mangum>=0.22.0",
+    "python-dotenv>=1.0",
+    "uvicorn>=0.54.0",
+]
+
+[tool.uv]
+package = false

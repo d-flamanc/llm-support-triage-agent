@@ -13,12 +13,9 @@ __pycache__/
 build/
 dist/
 
-# Preserved history of the imported lab repository
-.git-local-backup/
-
-# Laptop-only troubleshooting recordings
-/fixtures/
-/data/inference/
+# Local troubleshooting recordings (live-eval) and saved table exports (service)
+live-eval/fixtures/
+service/data/inference/
 
 # Editor and operating-system files
 .idea/
