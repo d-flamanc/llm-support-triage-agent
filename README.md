@@ -1,6 +1,6 @@
 # LLM Support Triage: Evaluate → Ship → Act
 
-[![CI](https://github.com/d-flamanc/llm-ticket-triage-api/actions/workflows/ci.yml/badge.svg)](https://github.com/d-flamanc/llm-ticket-triage-api/actions/workflows/ci.yml)
+[![CI](https://github.com/d-flamanc/llm-support-triage-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/d-flamanc/llm-support-triage-agent/actions/workflows/ci.yml)
 
 An end-to-end system for automating customer-support refund decisions with an LLM, built in
 four stages. Each stage answers one engineering question before the next one is allowed to
